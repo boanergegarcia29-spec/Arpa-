@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arpa en el aire</title>
+<style>
+body{margin:0;background:#101a2e;color:#f4f6fb;font-family:system-ui,sans-serif;text-align:center}
+h1{font-size:1.4rem;margin:12px}
+canvas{max-width:100%;max-height:70vh;border-radius:8px}
+button{font:inherit;padding:10px 18px;margin:6px;border:0;border-radius:6px;background:#ffd66b;color:#101a2e;cursor:pointer}
+p{margin:8px;line-height:1.5}
+</style>
+</head>
+<body>
+<h1>Arpa en el aire</h1>
+<p>Juntá pulgar e índice, mové la mano y soltá para crear una cuerda. Cruzala rápido con el índice para tocarla.</p>
+<button id="start">Encender cámara</button>
+<button id="clear">Borrar cuerdas</button>
+<p id="msg" role="status"></p>
+<canvas id="c" width="640" height="480"></canvas>
+<video id="v" playsinline muted hidden></video>
+
+<script type="module">
+const CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const NOTES = [130.8,155.6,174.6,196,233.1,261.6,311.1,349.2,392,466.2,523.3,622.3];
+const BONES = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+const $ = id => document.getElementById(id);
+const canvas = $("c"), ctx = canvas.getContext("2d"), video = $("v");
+let strings = [], hands = [{}, {}], audio, detector, last = -1;
+
+$("clear").onclick = () => strings = [];
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  $("msg").textContent = "Cargando, esperá un toque…";
+  try {
+    audio = new AudioContext();
+    await audio.resume();
+    const { HandLandmarker, FilesetResolver } = await import(CDN + "/vision_bundle.mjs");
+    const files = await FilesetResolver.forVisionTasks(CDN + "/wasm");
+    detector = await HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL }, runningMode: "VIDEO", numHands: 2
+    });
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } } });
+    await video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    $("msg").textContent = "Listo. Enseñá las manos.";
+    loop();
+  } catch (e) {
+    $("msg").textContent = "No arrancó: " + e.message + ". Revisá el internet y el permiso de cámara.";
+    $("start").disabled = false;
+  }
+};
+
+// Cuerda pulsada: onda triangular que se apaga poco a poco
+function play(freq) {
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = "triangle";
+  o.frequency.value = freq;
+  g.gain.setValueAtTime(0.3, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 1.5);
+  o.connect(g).connect(audio.destination);
+  o.start(t);
+  o.stop(t + 1.5);
+}
+
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const side = (a, b, p) => (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+const crosses = (p, q, a, b) => side(a, b, p) * side(a, b, q) < 0 && side(p, q, a) * side(p, q, b) < 0;
+
+function line(a, b, color, width) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  ctx.stroke();
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (video.currentTime === last) return;
+  last = video.currentTime;
+  const W = canvas.width, H = canvas.height, now = performance.now();
+  const found = detector.detectForVideo(video, now).landmarks;
+
+  // Imagen en modo espejo
+  ctx.save();
+  ctx.scale(-1, 1);
+  ctx.drawImage(video, -W, 0, W, H);
+  ctx.restore();
+
+  const list = found.map(h => h.map(p => ({ x: (1 - p.x) * W, y: p.y * H })));
+  // Ordenadas de izquierda a derecha para no confundir las manos
+  list.sort((a, b) => a[0].x - b[0].x);
+  if (list.length !== hands.filter(h => h.tip).length) hands = [{}, {}];
+
+  list.forEach((pts, i) => {
+    const hand = hands[i];
+    BONES.forEach(f => f.slice(1).forEach((j, k) => line(pts[f[k]], pts[j], "#ff5a5a", 2)));
+    ctx.fillStyle = "#8dff6a";
+    pts.forEach(p => { ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, 7); ctx.fill(); });
+
+    const size = dist(pts[0], pts[9]);
+    const gap = dist(pts[4], pts[8]) / size;
+    const mid = { x: (pts[4].x + pts[8].x) / 2, y: (pts[4].y + pts[8].y) / 2 };
+    const tip = pts[8];
+
+    if (!hand.from && gap < 0.25) hand.from = mid;           // empieza el pellizco
+    else if (hand.from && gap > 0.45) {                      // suelta: nace la cuerda
+      const len = dist(hand.from, mid);
+      if (len > W * 0.15) {
+        const n = Math.round((1 - Math.min(len / W, 1)) * (NOTES.length - 1));
+        strings.push({ a: hand.from, b: mid, freq: NOTES[n], hit: 0 });
+        if (strings.length > 8) strings.shift();
+        play(NOTES[n]);
+      }
+      hand.from = null;
+    }
+    if (hand.from) line(hand.from, mid, "#ffd66b", 3);
+    else if (hand.tip) {
+      for (const s of strings) {
+        if (now - s.hit > 200 && crosses(hand.tip, tip, s.a, s.b)) { s.hit = now; play(s.freq); }
+      }
+    }
+    hand.tip = tip;
+  });
+
+  for (const s of strings) {
+    const glow = Math.max(0, 1 - (now - s.hit) / 500);
+    ctx.shadowColor = "#b9a4ff";
+    ctx.shadowBlur = 8 + 25 * glow;
+    line(s.a, s.b, "#fff", 3 + 5 * glow);
+    ctx.shadowBlur = 0;
+  }
+}
+</script>
+</body>
+</html>
